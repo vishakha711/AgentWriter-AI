@@ -3,37 +3,36 @@ from __future__ import annotations
 import operator
 import os
 import re
-from datetime import date, timedelta
 from pathlib import Path
-from typing import TypedDict, List, Optional, Literal, Annotated
+from typing import Annotated, List, Literal, Optional, TypedDict
 
+import psycopg
+from dotenv import load_dotenv
+from langchain_community.tools.tavily_search import TavilySearchResults
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_groq import ChatGroq
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.types import Send
 
-from langchain_core.messages import SystemMessage, HumanMessage
-from langchain_community.tools.tavily_search import TavilySearchResults
-
-from langchain_groq import ChatGroq
-from langchain_ollama import ChatOllama
-import psycopg
-from psycopg.rows import dict_row
-from langgraph.checkpoint.postgres import PostgresSaver
-from dotenv import load_dotenv
-import os 
+# ============================================================
+# 0. Environment
+# ============================================================
 
 load_dotenv()
 
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
 
-def get_database_url():
+def get_database_url() -> str:
     database_url = os.getenv("DATABASE_URL")
 
     if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. Please add your Render PostgreSQL External Database URL to .env"
-        )
+        raise ValueError("DATABASE_URL is missing from your .env file.")
 
     if "sslmode=" not in database_url:
         separator = "&" if "?" in database_url else "?"
@@ -42,27 +41,40 @@ def get_database_url():
     return database_url
 
 
+if not GROQ_API_KEY:
+    raise ValueError("GROQ_API_KEY is missing from your .env file.")
+
+# Tavily is a separate web-search service. It is required only when
+# the router decides that web research is needed.
+# The Groq key does NOT replace the Tavily key.
 
 
-# -----------------------------
-# 1) Schemas
-# -----------------------------
+# ============================================================
+# 1. Pydantic schemas
+# ============================================================
+
 class Task(BaseModel):
     id: int
     title: str
-
     goal: str = Field(
         ...,
-        description="One sentence describing what the reader should be able to do/understand after this section.",
+        description=(
+            "One sentence describing what the reader should be able "
+            "to do or understand after this section."
+        ),
     )
     bullets: List[str] = Field(
         ...,
         min_length=3,
         max_length=6,
-        description="3–6 concrete, non-overlapping subpoints to cover in this section.",
+        description="3-6 concrete, non-overlapping subpoints for this section.",
     )
-    target_words: int = Field(..., description="Target word count for this section (120–550).")
-
+    target_words: int = Field(
+        ...,
+        ge=120,
+        le=550,
+        description="Target word count for this section (120-550).",
+    )
     tags: List[str] = Field(default_factory=list)
     requires_research: bool = False
     requires_citations: bool = False
@@ -73,7 +85,13 @@ class Plan(BaseModel):
     blog_title: str
     audience: str
     tone: str
-    blog_kind: Literal["explainer", "tutorial", "news_roundup", "comparison", "system_design"] = "explainer"
+    blog_kind: Literal[
+        "explainer",
+        "tutorial",
+        "news_roundup",
+        "comparison",
+        "system_design",
+    ] = "explainer"
     constraints: List[str] = Field(default_factory=list)
     tasks: List[Task]
 
@@ -81,7 +99,7 @@ class Plan(BaseModel):
 class EvidenceItem(BaseModel):
     title: str
     url: str
-    published_at: Optional[str] = None  # keep if Tavily provides; DO NOT rely on it
+    published_at: Optional[str] = None
     snippet: Optional[str] = None
     source: Optional[str] = None
 
@@ -97,13 +115,14 @@ class EvidencePack(BaseModel):
 
 
 class ImageSpec(BaseModel):
-    placeholder: str = Field(..., description="e.g. [[IMAGE_1]]")
-    filename: str = Field(..., description="Save under images/, e.g. qkv_flow.png")
+    placeholder: str = Field(..., description="For example: [[IMAGE_1]]")
+    filename: str = Field(..., description="Filename under images/, e.g. workflow.png")
     alt: str
     caption: str
-    prompt: str = Field(..., description="Prompt to send to the image model.")
-    size: Literal["1024x1024", "1024x1536", "1536x1024"] = "1024x1024"
-    quality: Literal["low", "medium", "high"] = "medium"
+    prompt: str = Field(
+        ...,
+        description="Detailed prompt describing the diagram or image to create.",
+    )
 
 
 class GlobalImagePlan(BaseModel):
@@ -111,64 +130,74 @@ class GlobalImagePlan(BaseModel):
     images: List[ImageSpec] = Field(default_factory=list)
 
 
+# ============================================================
+# 2. LangGraph state
+# ============================================================
 
-
-class State(TypedDict):
+class State(TypedDict, total=False):
     topic: str
 
-    # routing / research
+    # Router and research
     mode: str
     needs_research: bool
     queries: List[str]
     evidence: List[EvidenceItem]
     plan: Optional[Plan]
 
-    # workers
-    sections: Annotated[List[tuple[int, str]], operator.add]  # (task_id, section_md)
+    # Parallel workers: each worker returns one (task_id, markdown) pair.
+    sections: Annotated[List[tuple[int, str]], operator.add]
 
-    # reducer/image
+    # Reducer and image-planning stage
     merged_md: str
     md_with_placeholders: str
     image_specs: List[dict]
 
+    # Final markdown
     final: str
 
 
+# ============================================================
+# 3. Groq LLM
+# ============================================================
 
-
-llm = ChatOllama(
-    model="llama3.1:8b",
-    base_url="http://localhost:11434",
+# You can change the model to another model currently available
+# in your Groq account.
+llm = ChatGroq(
+    model="openai/gpt-oss-120b",
     temperature=0,
-    num_ctx=32768,
+    api_key=GROQ_API_KEY,
 )
 
 
+# ============================================================
+# 4. Router
+# ============================================================
 
-# -----------------------------
-# 3) Router (decide upfront)
-# -----------------------------
-ROUTER_SYSTEM = """You are a routing module for a technical blog planner.
+ROUTER_SYSTEM = """
+You are a routing module for a technical blog planner.
 
 Decide whether web research is needed BEFORE planning.
 
 Modes:
 - closed_book (needs_research=false):
-  Evergreen topics where correctness does not depend on recent facts (concepts, fundamentals).
+  Evergreen topics where correctness does not depend on recent facts.
 - hybrid (needs_research=true):
-  Mostly evergreen but needs up-to-date examples/tools/models to be useful.
+  Mostly evergreen topics that need current examples, tools, models, or releases.
 - open_book (needs_research=true):
-  Mostly volatile: weekly roundups, "this week", "latest", rankings, pricing, policy/regulation.
+  Volatile topics such as latest news, weekly roundups, rankings, pricing,
+  policies, and regulations.
 
 If needs_research=true:
-- Output 3–10 high-signal queries.
-- Queries should be scoped and specific (avoid generic queries like just "AI" or "LLM").
-- If user asked for "last week/this week/latest", reflect that constraint IN THE QUERIES.
+- Return 3-10 useful and specific search queries.
+- Avoid generic queries such as only "AI" or "LLM".
+- If the user asks for latest/current information, include that time constraint
+  in the queries.
 """
 
+
 def router_node(state: State) -> dict:
-    
     topic = state["topic"]
+
     decider = llm.with_structured_output(RouterDecision)
     decision = decider.invoke(
         [
@@ -183,58 +212,69 @@ def router_node(state: State) -> dict:
         "queries": decision.queries,
     }
 
+
 def route_next(state: State) -> str:
-    return "research" if state["needs_research"] else "orchestrator"
+    return "research" if state.get("needs_research", False) else "orchestrator"
 
 
+# ============================================================
+# 5. Research using Tavily
+# ============================================================
 
-
-
-# -----------------------------
-# 4) Research (Tavily) 
-# -----------------------------
 def _tavily_search(query: str, max_results: int = 5) -> List[dict]:
-    
-    tool = TavilySearchResults(max_results=max_results)
+    if not TAVILY_API_KEY:
+        raise ValueError(
+            "TAVILY_API_KEY is missing. Add it to .env to enable web research. "
+            "Groq API key cannot be used as a Tavily API key."
+        )
+
+    tool = TavilySearchResults(
+        max_results=max_results,
+        tavily_api_key=TAVILY_API_KEY,
+    )
     results = tool.invoke({"query": query})
 
     normalized: List[dict] = []
-    for r in results or []:
+    for result in results or []:
         normalized.append(
             {
-                "title": r.get("title") or "",
-                "url": r.get("url") or "",
-                "snippet": r.get("content") or r.get("snippet") or "",
-                "published_at": r.get("published_date") or r.get("published_at"),
-                "source": r.get("source"),
+                "title": result.get("title") or "",
+                "url": result.get("url") or "",
+                "snippet": result.get("content") or result.get("snippet") or "",
+                "published_at": (
+                    result.get("published_date") or result.get("published_at")
+                ),
+                "source": result.get("source"),
             }
         )
+
     return normalized
 
 
-RESEARCH_SYSTEM = """You are a research synthesizer for technical writing.
+RESEARCH_SYSTEM = """
+You are a research synthesizer for technical writing.
 
 Given raw web search results, produce a deduplicated list of EvidenceItem objects.
 
 Rules:
-- Only include items with a non-empty url.
-- Prefer relevant + authoritative sources (company blogs, docs, reputable outlets).
-- If a published date is explicitly present in the result payload, keep it as YYYY-MM-DD.
-  If missing or unclear, set published_at=null. Do NOT guess.
+- Only include items with a non-empty URL.
+- Prefer relevant and authoritative sources, such as official documentation,
+  company engineering blogs, and reputable publications.
+- Keep a publication date only when it is explicitly present.
+- Never guess a publication date.
 - Keep snippets short.
 - Deduplicate by URL.
 """
 
-def research_node(state: State) -> dict:
 
-    # take the first 10 queries from state
-    queries = (state.get("queries", []) or [])
+def research_node(state: State) -> dict:
+    queries = state.get("queries", []) or []
     max_results = 6
 
     raw_results: List[dict] = []
 
-    for q in queries:
-        raw_results.extend(_tavily_search(q, max_results=max_results))
+    for query in queries[:10]:
+        raw_results.extend(_tavily_search(query, max_results=max_results))
 
     if not raw_results:
         return {"evidence": []}
@@ -243,59 +283,56 @@ def research_node(state: State) -> dict:
     pack = extractor.invoke(
         [
             SystemMessage(content=RESEARCH_SYSTEM),
-            HumanMessage(content=f"Raw results:\n{raw_results}"),
+            HumanMessage(content=f"Raw search results:\n{raw_results}"),
         ]
     )
 
-    # Deduplicate by URL
-    dedup = {}
-    for e in pack.evidence:
-        if e.url:
-            dedup[e.url] = e
+    # Deduplicate by URL.
+    deduplicated = {}
+    for item in pack.evidence:
+        if item.url:
+            deduplicated[item.url] = item
 
-    return {"evidence": list(dedup.values())}
-
-
+    return {"evidence": list(deduplicated.values())}
 
 
+# ============================================================
+# 6. Orchestrator: create the blog plan
+# ============================================================
 
-# -----------------------------
-# 5) Orchestrator (Plan)
-# -----------------------------
-ORCH_SYSTEM = """You are a senior technical writer and developer advocate.
-Your job is to produce a highly actionable outline for a technical blog post.
+ORCH_SYSTEM = """
+You are a senior technical writer and developer advocate.
+Create an actionable outline for a technical blog post.
 
 Hard requirements:
-- Create 5–9 sections (tasks) suitable for the topic and audience.
-- Each task must include:
-  1) goal (1 sentence)
-  2) 3–6 bullets that are concrete, specific, and non-overlapping
-  3) target word count (120–550)
+- Create 5-9 sections (tasks).
+- Every task must contain:
+  1. A one-sentence goal.
+  2. 3-6 concrete, non-overlapping bullets.
+  3. A target word count between 120 and 550.
 
-Quality bar:
-- Assume the reader is a developer; use correct terminology.
-- Bullets must be actionable: build/compare/measure/verify/debug.
-- Ensure the overall plan includes at least 2 of these somewhere:
-  * minimal code sketch / MWE (set requires_code=True for that section)
-  * edge cases / failure modes
-  * performance/cost considerations
-  * security/privacy considerations (if relevant)
-  * debugging/observability tips
+Quality requirements:
+- Assume the reader is a developer.
+- Use correct technical terminology.
+- Include at least two of these across the plan:
+  * A minimal code example.
+  * Edge cases or failure modes.
+  * Performance or cost considerations.
+  * Security or privacy considerations, where relevant.
+  * Debugging or observability tips.
 
-Grounding rules:
-- Mode closed_book: keep it evergreen; do not depend on evidence.
-- Mode hybrid:
-  - Use evidence for up-to-date examples (models/tools/releases) in bullets.
-  - Mark sections using fresh info as requires_research=True and requires_citations=True.
-- Mode open_book:
-  - Set blog_kind = "news_roundup".
-  - Every section is about summarizing events + implications.
-  - DO NOT include tutorial/how-to sections unless user explicitly asked for that.
-  - If evidence is empty or insufficient, create a plan that transparently says "insufficient sources"
-    and includes only what can be supported.
+Grounding:
+- closed_book: use evergreen knowledge; do not depend on external evidence.
+- hybrid: use evidence for up-to-date examples, tools, and releases.
+  Mark sections needing fresh information with requires_research=True
+  and requires_citations=True.
+- open_book: set blog_kind to news_roundup.
+  Focus on events and implications, not tutorials.
+  If evidence is insufficient, say so transparently and do not invent claims.
 
-Output must strictly match the Plan schema.
+Return output matching the Plan schema.
 """
+
 
 def orchestrator_node(state: State) -> dict:
     planner = llm.with_structured_output(Plan)
@@ -310,8 +347,8 @@ def orchestrator_node(state: State) -> dict:
                 content=(
                     f"Topic: {state['topic']}\n"
                     f"Mode: {mode}\n\n"
-                    f"Evidence (ONLY use for fresh claims; may be empty):\n"
-                    f"{[e.model_dump() for e in evidence][:16]}"
+                    "Evidence (use only for fresh claims; may be empty):\n"
+                    f"{[item.model_dump() for item in evidence][:16]}"
                 )
             ),
         ]
@@ -319,81 +356,93 @@ def orchestrator_node(state: State) -> dict:
 
     return {"plan": plan}
 
-# -----------------------------
-# 6) Fanout
-# -----------------------------
+
+# ============================================================
+# 7. Fan-out: send each task to a worker
+# ============================================================
+
 def fanout(state: State):
+    plan = state["plan"]
+    if plan is None:
+        raise ValueError("The orchestrator did not produce a blog plan.")
+
     return [
         Send(
             "worker",
             {
                 "task": task.model_dump(),
                 "topic": state["topic"],
-                "mode": state["mode"],
-                "plan": state["plan"].model_dump(),
-                "evidence": [e.model_dump() for e in state.get("evidence", [])],
+                "mode": state.get("mode", "closed_book"),
+                "plan": plan.model_dump(),
+                "evidence": [
+                    item.model_dump()
+                    for item in state.get("evidence", [])
+                ],
             },
         )
-        for task in state["plan"].tasks
+        for task in plan.tasks
     ]
 
 
+# ============================================================
+# 8. Worker: write one blog section
+# ============================================================
 
-
-
-
-# -----------------------------
-# 7) Worker (write one section)
-# -----------------------------
-WORKER_SYSTEM = """You are a senior technical writer and developer advocate.
+WORKER_SYSTEM = """
+You are a senior technical writer and developer advocate.
 Write ONE section of a technical blog post in Markdown.
 
 Hard constraints:
-- Follow the provided Goal and cover ALL Bullets in order (do not skip or merge bullets).
-- Stay close to Target words (±15%).
-- Output ONLY the section content in Markdown (no blog title H1, no extra commentary).
-- Start with a '## <Section Title>' heading.
+- Follow the provided goal.
+- Cover every bullet in the given order.
+- Stay within 15% of the target word count.
+- Output only the section content in Markdown.
+- Do not write the overall blog title.
+- Start with a level-two Markdown heading.
 
-Scope guard:
-- If blog_kind == "news_roundup": do NOT turn this into a tutorial/how-to guide.
-  Do NOT teach web scraping, RSS, automation, or "how to fetch news" unless bullets explicitly ask for it.
-  Focus on summarizing events and implications.
+Scope:
+- If blog_kind is news_roundup, do not turn the section into a tutorial.
+- Focus on supported events and their implications.
 
-Grounding policy:
-- If mode == open_book:
-  - Do NOT introduce any specific event/company/model/funding/policy claim unless it is supported by provided Evidence URLs.
-  - For each event claim, attach a source as a Markdown link: ([Source](URL)).
-  - Only use URLs provided in Evidence. If not supported, write: "Not found in provided sources."
-- If requires_citations == true:
-  - For outside-world claims, cite Evidence URLs the same way.
-- Evergreen reasoning is OK without citations unless requires_citations is true.
+Grounding:
+- If mode is open_book, do not introduce a specific event, company, model,
+  funding, or policy claim unless supported by the provided evidence.
+- For supported external claims, attach a Markdown source link.
+- Only use URLs supplied in the evidence.
+- If a claim cannot be supported by the supplied evidence, say:
+  "Not found in provided sources."
+- If requires_citations is true, cite external claims using supplied evidence.
+- Evergreen explanations do not need citations unless requested.
 
 Code:
-- If requires_code == true, include at least one minimal, correct code snippet relevant to the bullets.
+- If requires_code is true, include at least one minimal, correct code snippet.
 
 Style:
-- Short paragraphs, bullets where helpful, code fences for code.
-- Avoid fluff/marketing. Be precise and implementation-oriented.
+- Use short paragraphs and useful bullets.
+- Avoid fluff and marketing language.
+- Be precise and implementation-oriented.
 """
 
+
 def worker_node(payload: dict) -> dict:
-    
     task = Task(**payload["task"])
     plan = Plan(**payload["plan"])
-    evidence = [EvidenceItem(**e) for e in payload.get("evidence", [])]
-    topic = payload["topic"]
-    mode = payload.get("mode", "closed_book")
+    evidence = [
+        EvidenceItem(**item)
+        for item in payload.get("evidence", [])
+    ]
 
     bullets_text = "\n- " + "\n- ".join(task.bullets)
 
     evidence_text = ""
     if evidence:
         evidence_text = "\n".join(
-            f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'}".strip()
-            for e in evidence[:20]
+            f"- {item.title} | {item.url} | "
+            f"{item.published_at or 'date unknown'} | {item.snippet or ''}"
+            for item in evidence[:20]
         )
 
-    section_md = llm.invoke(
+    response = llm.invoke(
         [
             SystemMessage(content=WORKER_SYSTEM),
             HumanMessage(
@@ -403,61 +452,71 @@ def worker_node(payload: dict) -> dict:
                     f"Tone: {plan.tone}\n"
                     f"Blog kind: {plan.blog_kind}\n"
                     f"Constraints: {plan.constraints}\n"
-                    f"Topic: {topic}\n"
-                    f"Mode: {mode}\n\n"
+                    f"Topic: {payload['topic']}\n"
+                    f"Mode: {payload.get('mode', 'closed_book')}\n\n"
                     f"Section title: {task.title}\n"
                     f"Goal: {task.goal}\n"
                     f"Target words: {task.target_words}\n"
                     f"Tags: {task.tags}\n"
-                    f"requires_research: {task.requires_research}\n"
-                    f"requires_citations: {task.requires_citations}\n"
-                    f"requires_code: {task.requires_code}\n"
+                    f"Requires research: {task.requires_research}\n"
+                    f"Requires citations: {task.requires_citations}\n"
+                    f"Requires code: {task.requires_code}\n"
                     f"Bullets:{bullets_text}\n\n"
-                    f"Evidence (ONLY use these URLs when citing):\n{evidence_text}\n"
+                    "Evidence (use only these URLs when citing):\n"
+                    f"{evidence_text}"
                 )
             ),
         ]
-    ).content.strip()
+    )
 
-    return {"sections": [(task.id, section_md)]}
-
-
-
-
+    section_markdown = response.content.strip()
+    return {"sections": [(task.id, section_markdown)]}
 
 
 # ============================================================
-# 8) ReducerWithImages (subgraph)
-#    merge_content -> decide_images -> generate_and_place_images
+# 9. Reducer: merge sections and plan diagrams
 # ============================================================
+
 def merge_content(state: State) -> dict:
-
     plan = state["plan"]
+    if plan is None:
+        raise ValueError("Cannot merge sections because the plan is missing.")
 
-    ordered_sections = [md for _, md in sorted(state["sections"], key=lambda x: x[0])]
+    ordered_sections = [
+        markdown
+        for _, markdown in sorted(
+            state.get("sections", []),
+            key=lambda item: item[0],
+        )
+    ]
+
     body = "\n\n".join(ordered_sections).strip()
-    merged_md = f"# {plan.blog_title}\n\n{body}\n"
-    return {"merged_md": merged_md}
+    merged_markdown = f"# {plan.blog_title}\n\n{body}\n"
+
+    return {"merged_md": merged_markdown}
 
 
-DECIDE_IMAGES_SYSTEM = """You are an expert technical editor.
-Decide if images/diagrams are needed for THIS blog.
+DECIDE_IMAGES_SYSTEM = """
+You are an expert technical editor.
+Decide whether technical diagrams would materially improve this blog.
 
 Rules:
-- Max 3 images total.
-- Each image must materially improve understanding (diagram/flow/table-like visual).
-- Insert placeholders exactly: [[IMAGE_1]], [[IMAGE_2]], [[IMAGE_3]].
-- If no images needed: md_with_placeholders must equal input and images=[].
-- Avoid decorative images; prefer technical diagrams with short labels.
-Return strictly GlobalImagePlan.
+- Propose at most 3 diagrams.
+- Prefer architecture diagrams, process flows, and technical concept diagrams.
+- Avoid decorative images.
+- Insert placeholders exactly as [[IMAGE_1]], [[IMAGE_2]], or [[IMAGE_3]].
+- If no diagram is needed, return the original Markdown unchanged and images=[].
+- Each image prompt must describe a clear, useful technical diagram.
+- Return output matching the GlobalImagePlan schema.
 """
 
+
 def decide_images(state: State) -> dict:
-    
     planner = llm.with_structured_output(GlobalImagePlan)
-    merged_md = state["merged_md"]
+
     plan = state["plan"]
-    assert plan is not None
+    if plan is None:
+        raise ValueError("Cannot plan diagrams because the blog plan is missing.")
 
     image_plan = planner.invoke(
         [
@@ -466,8 +525,8 @@ def decide_images(state: State) -> dict:
                 content=(
                     f"Blog kind: {plan.blog_kind}\n"
                     f"Topic: {state['topic']}\n\n"
-                    "Insert placeholders + propose image prompts.\n\n"
-                    f"{merged_md}"
+                    "Add diagram placeholders only where they improve understanding.\n\n"
+                    f"{state['merged_md']}"
                 )
             ),
         ]
@@ -475,156 +534,160 @@ def decide_images(state: State) -> dict:
 
     return {
         "md_with_placeholders": image_plan.md_with_placeholders,
-        "image_specs": [img.model_dump() for img in image_plan.images],
+        "image_specs": [
+            image.model_dump()
+            for image in image_plan.images
+        ],
     }
 
 
-def _gemini_generate_image_bytes(prompt: str) -> bytes:
-    """
-    Returns raw image bytes generated by Gemini.
-    Requires: pip install google-genai
-    Env var: GOOGLE_API_KEY
-    """
-    from google import genai
-    from google.genai import types
-
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is not set.")
-
-    client = genai.Client(api_key=api_key)
-
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash-image",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            safety_settings=[
-                types.SafetySetting(
-                    category="HARM_CATEGORY_DANGEROUS_CONTENT",
-                    threshold="BLOCK_ONLY_HIGH",
-                )
-            ],
-        ),
-    )
-
-    # Depending on SDK version, parts may hang off resp.candidates[0].content.parts
-    parts = getattr(resp, "parts", None)
-    if not parts and getattr(resp, "candidates", None):
-        try:
-            parts = resp.candidates[0].content.parts
-        except Exception:
-            parts = None
-
-    if not parts:
-        raise RuntimeError("No image content returned (safety/quota/SDK change).")
-
-    for part in parts:
-        inline = getattr(part, "inline_data", None)
-        if inline and getattr(inline, "data", None):
-            return inline.data
-
-    raise RuntimeError("No inline image bytes found in response.")
-
-
 def generate_and_place_images(state: State) -> dict:
+    """
+    Groq text models do not generate image bytes.
+    Therefore, this Groq-only version keeps useful diagram prompts in the
+    Markdown instead of calling Gemini or another image-generation provider.
+    """
 
     plan = state["plan"]
-    assert plan is not None
+    if plan is None:
+        raise ValueError("The blog plan is missing.")
 
-    md = state.get("md_with_placeholders") or state["merged_md"]
+    markdown = (
+        state.get("md_with_placeholders")
+        or state.get("merged_md", "")
+    )
     image_specs = state.get("image_specs", []) or []
-
-    # If no images requested, just write merged markdown
-    if not image_specs:
-        filename = f"{plan.blog_title}.md"
-        Path(filename).write_text(md, encoding="utf-8")
-        return {"final": md}
-
-    images_dir = Path("images")
-    images_dir.mkdir(exist_ok=True)
 
     for spec in image_specs:
         placeholder = spec["placeholder"]
-        filename = spec["filename"]
-        out_path = images_dir / filename
+        prompt_block = (
+            f"> **Diagram suggestion: {spec.get('caption', 'Technical diagram')}**\n>\n"
+            f"> **Alt text:** {spec.get('alt', '')}\n>\n"
+            f"> **Suggested filename:** `images/{spec.get('filename', 'diagram.png')}`\n>\n"
+            f"> **Image prompt:** {spec.get('prompt', '')}\n"
+        )
+        markdown = markdown.replace(placeholder, prompt_block)
 
-        # generate only if needed
-        if not out_path.exists():
-            try:
-                img_bytes = _gemini_generate_image_bytes(spec["prompt"])
-                out_path.write_bytes(img_bytes)
-            except Exception as e:
-                # graceful fallback: keep doc usable
-                prompt_block = (
-                    f"> **[IMAGE GENERATION FAILED]** {spec.get('caption','')}\n>\n"
-                    f"> **Alt:** {spec.get('alt','')}\n>\n"
-                    f"> **Prompt:** {spec.get('prompt','')}\n>\n"
-                    f"> **Error:** {e}\n"
-                )
-                md = md.replace(placeholder, prompt_block)
-                continue
+    # Make a safe filename for Windows and other operating systems.
+    safe_title = re.sub(r'[<>:"/\\\\|?*]+', "_", plan.blog_title).strip(" .")
+    if not safe_title:
+        safe_title = "generated_blog"
 
-        img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"
-        md = md.replace(placeholder, img_md)
+    output_path = Path(f"{safe_title}.md")
+    output_path.write_text(markdown, encoding="utf-8")
 
-    filename = f"{plan.blog_title}.md"
-    Path(filename).write_text(md, encoding="utf-8")
-    return {"final": md}
+    return {"final": markdown}
 
 
+# ============================================================
+# 10. Build reducer subgraph
+# ============================================================
 
-
-# build reducer subgraph
 reducer_graph = StateGraph(State)
+
 reducer_graph.add_node("merge_content", merge_content)
 reducer_graph.add_node("decide_images", decide_images)
-reducer_graph.add_node("generate_and_place_images", generate_and_place_images)
+reducer_graph.add_node(
+    "generate_and_place_images",
+    generate_and_place_images,
+)
+
 reducer_graph.add_edge(START, "merge_content")
 reducer_graph.add_edge("merge_content", "decide_images")
 reducer_graph.add_edge("decide_images", "generate_and_place_images")
 reducer_graph.add_edge("generate_and_place_images", END)
+
 reducer_subgraph = reducer_graph.compile()
 
-reducer_subgraph
+
+# ============================================================
+# 11. Build main graph
+# ============================================================
+
+graph = StateGraph(State)
+
+graph.add_node("router", router_node)
+graph.add_node("research", research_node)
+graph.add_node("orchestrator", orchestrator_node)
+graph.add_node("worker", worker_node)
+graph.add_node("reducer", reducer_subgraph)
+
+graph.add_edge(START, "router")
+
+graph.add_conditional_edges(
+    "router",
+    route_next,
+    {
+        "research": "research",
+        "orchestrator": "orchestrator",
+    },
+)
+
+graph.add_edge("research", "orchestrator")
+
+graph.add_conditional_edges(
+    "orchestrator",
+    fanout,
+    ["worker"],
+)
+
+graph.add_edge("worker", "reducer")
+graph.add_edge("reducer", END)
 
 
+# ============================================================
+# 12. PostgreSQL checkpointer
+# ============================================================
 
-# -----------------------------
-# 9) Build main graph
-# -----------------------------
-g = StateGraph(State)
-g.add_node("router", router_node)
-g.add_node("research", research_node)
-g.add_node("orchestrator", orchestrator_node)
-g.add_node("worker", worker_node)
-g.add_node("reducer", reducer_subgraph)
-
-g.add_edge(START, "router")
-g.add_conditional_edges("router", route_next, {"research": "research", "orchestrator": "orchestrator"})
-g.add_edge("research", "orchestrator")
-
-g.add_conditional_edges("orchestrator", fanout, ["worker"])
-g.add_edge("worker", "reducer")
-g.add_edge("reducer", END)
-
-
-
-# =========================
-# PostgreSQL Checkpointer
-# =========================
 DATABASE_URL = get_database_url()
 
 _conn = psycopg.connect(
     DATABASE_URL,
     autocommit=True,
-    row_factory=dict_row
+    row_factory=dict_row,
+    connect_timeout=30,
 )
 
 checkpointer = PostgresSaver(_conn)
 checkpointer.setup()
 
+app = graph.compile(checkpointer=checkpointer)
 
 
-app = g.compile(checkpointer=checkpointer)
-app
+# ============================================================
+# 13. Run the blog-writing agent
+# ============================================================
+
+def generate_blog(topic: str, thread_id: str = "blog-session-1") -> str:
+    """
+    Generate a blog and save its LangGraph state in PostgreSQL.
+
+    Use a different thread_id for each separate blog conversation.
+    """
+
+    result = app.invoke(
+        {"topic": topic},
+        config={
+            "configurable": {
+                "thread_id": thread_id,
+            }
+        },
+    )
+
+    return result["final"]
+
+
+if __name__ == "__main__":
+    blog_topic = input("Enter your blog topic: ").strip()
+
+    if not blog_topic:
+        raise ValueError("Please enter a blog topic.")
+
+    blog = generate_blog(
+        topic=blog_topic,
+        thread_id="blog-session-1",
+    )
+
+    print("\nBlog generated successfully!\n")
+    print(blog)
+    print("\nThe Markdown blog has also been saved in the current folder.")

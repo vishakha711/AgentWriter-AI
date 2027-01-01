@@ -31,7 +31,7 @@ This repository contains two core parts:
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/entbappy/AgentWriter-AI.git
+git clone https://github.com/vishakha711/AgentWriter-AI.git
 cd AgentWriter-AI
 ```
 
@@ -78,14 +78,12 @@ Create a `.env` file in the project root with the required keys:
 DATABASE_URL=postgresql://<user>:<password>@<host>:<port>/<db>
 TAVILY_API_KEY=your_tavily_key
 GROQ_API_KEY=your_groq_key
-GOOGLE_API_KEY=your_google_ai_key
 ```
 
 Notes:
 
 - `DATABASE_URL` is required for the Postgres checkpointer.
 - `TAVILY_API_KEY` is used for research-backed article generation.
-- `GOOGLE_API_KEY` is used when image generation is enabled.
 - `GROQ_API_KEY` is included in the dependency stack and may be used for alternate model routing flows.
 
 ### 6. Run the app
@@ -155,4 +153,3 @@ This project builds on top of excellent open-source tooling, including:
 - Ollama
 - PostgreSQL
 - Tavily
-- Google GenAI
